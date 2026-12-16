@@ -1,0 +1,30 @@
+# CodeRabbit configuration for the review fork of dsh-aurabot-qq-v2.
+# The synthetic base branch is `upstream-beta` (upstream aureth-labs beta),
+# so auto-review has to opt into it explicitly.
+language: zh-CN
+
+reviews:
+  profile: chill
+  high_level_summary: true
+  changed_files_summary: true
+  sequence_diagrams: false
+  collapse_walkthrough: true
+  review_status: true
+  poem: false
+  in_progress_fortune: false
+  estimate_code_review_effort: false
+  suggested_labels: false
+  auto_apply_labels: false
+  suggested_reviewers: false
+  auto_review:
+    enabled: true
+    drafts: false
+    auto_incremental_review: true
+    base_branches:
+      - "^upstream-beta$"
+  path_filters:
+    - "!lib/**"
+    - "!dist/**"
+    - "!node_modules/**"
+    - "!data/models/**"
+    - "!pnpm-lock.yaml"
