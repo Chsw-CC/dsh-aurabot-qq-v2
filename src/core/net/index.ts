@@ -45,6 +45,8 @@ export interface FetchOptions {
 
 interface GuardedOptions extends FetchOptions {
   fetchImpl?: typeof fetch
+  /** 附加到每一跳请求的请求头（如 B 站 CDN 需要的 Referer / Cookie）。 */
+  headers?: Record<string, string>
 }
 
 interface MediaElement {
@@ -273,7 +275,12 @@ export async function fetchGuarded(url: string, o: GuardedOptions = {}): Promise
     const timeout = AbortSignal.timeout(o.timeoutMs ?? 20000)
     const signal = o.signal ? AbortSignal.any([o.signal, timeout]) : timeout
     const mode = currentSsrpMode()
-    const request = { signal, redirect: 'manual' as const, dispatcher: publicAgents[mode] }
+    const request = {
+      signal,
+      redirect: 'manual' as const,
+      dispatcher: publicAgents[mode],
+      ...(o.headers ? { headers: o.headers } : {}),
+    }
     let r: Response
     try {
       r = await fetchImpl(current, request)
@@ -287,6 +294,7 @@ export async function fetchGuarded(url: string, o: GuardedOptions = {}): Promise
             signal: retrySignal,
             redirect: 'manual' as const,
             dispatcher: qqTls12Agents[mode],
+            ...(o.headers ? { headers: o.headers } : {}),
           })
         } catch (retryError) {
           throw formatFetchError(retryError)
