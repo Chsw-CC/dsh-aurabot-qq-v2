@@ -8,10 +8,10 @@
 //   模块不再自己保存密钥、模型名或维护第二套 HTTP 通道。
 // - 数据目录改由 ctx.dataDir() 提供（多机器人/多实例隔离），配置由插件 Schema 管理。
 // - 缓存、输入归一、时长/体积限额与「全空即失败」的错误语义保持不变。
-import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { isAbsolute, join } from 'node:path'
-import { assertPublicUrl } from '../../../src/core/net/index.ts'
+import { createHash, randomBytes } from 'node:crypto'
+import { existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { dirname, isAbsolute, join } from 'node:path'
+import { assertPublicUrl, fetchGuarded } from '../../../src/core/net/index.ts'
 import { cacheKey } from './cache.ts'
 
 export const UA =
@@ -111,12 +111,33 @@ export function classifyError(e: any): any {
 
 /* ---------------- 输入归一 ---------------- */
 
-export function findVideoId(s: string): { bvid?: string; aid?: number; short?: string } | null {
+const SHORT_LINK_HOSTS = new Set(['b23.tv', 'bili2233.cn'])
+
+function bareHost(hostname: string): string {
+  return String(hostname || '').toLowerCase().replace(/\.$/, '')
+}
+
+/** 仅按解析后的 hostname 精确匹配 B 站短链域名，避免 `?b23.tv` 之类子串把任意地址误判为短链。 */
+export function isBiliShortUrl(s: string): boolean {
+  try {
+    const u = new URL(s)
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false
+    return SHORT_LINK_HOSTS.has(bareHost(u.hostname))
+  } catch {
+    return false
+  }
+}
+
+function isBiliHost(hostname: string): boolean {
+  const host = bareHost(hostname)
+  return host === 'bilibili.com' || host.endsWith('.bilibili.com')
+}
+
+export function findVideoId(s: string): { bvid?: string; aid?: number } | null {
   const bv = s.match(/\b(BV[0-9A-Za-z]{10})\b/)?.[1]
   if (bv) return { bvid: bv }
   const av = s.match(/\bav(\d+)\b/i)?.[1]
   if (av) return { aid: Number(av) }
-  if (/^https?:\/\/(?:b23\.tv|bili2233\.cn)\//i.test(s)) return { short: s }
   return null
 }
 
@@ -132,9 +153,25 @@ function shortHash(s: unknown): string {
   return createHash('sha256').update(String(s || '')).digest('hex').slice(0, 16)
 }
 
-function normalizeUrlInput(s: string): NormalizedInput {
-  const u = new URL(s)
-  if (!/^https?:$/.test(u.protocol)) throw new Error(`不支持的 URL 协议: ${u.protocol}`)
+/** 字符串 URL 与对象 {url}/{src} 共用同一套识别：短链按 hostname 判断，B 站链接走 B 站路线。 */
+function normalizeHttpUrl(s: string): NormalizedInput {
+  let u: URL
+  try {
+    u = new URL(s)
+  } catch {
+    throw new Error(`无效的 URL: ${s.slice(0, 80)}`)
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+    throw new Error(`不支持的 URL 协议: ${u.protocol}`)
+  }
+  const host = bareHost(u.hostname)
+  if (SHORT_LINK_HOSTS.has(host)) return { kind: 'bilibili-short', url: s, raw: s }
+  if (isBiliHost(host)) {
+    const vid = findVideoId(s)
+    if (vid?.bvid) return { kind: 'bilibili', bvid: vid.bvid, p: urlPartP(s), raw: s }
+    if (vid?.aid) return { kind: 'bilibili', aid: vid.aid, p: urlPartP(s), raw: s }
+    return { kind: 'bilibili-short', url: s, raw: s }
+  }
   return { kind: 'url', url: s, raw: s }
 }
 
@@ -158,29 +195,17 @@ export function normalizeInput(raw: any): NormalizedInput {
     const p = raw.path || raw.file || raw.localPath
     if (p) return normalizePathInput(String(p))
     const u = raw.url || raw.src
-    if (u) return normalizeUrlInput(String(u))
+    if (u) return normalizeHttpUrl(String(u).trim())
     throw new Error('input 对象需要 path / url / messageId 之一')
   }
   const s = String(raw || '').trim()
   if (!s) throw new Error('input 不能为空')
+  if (/^(?:b23\.tv|bili2233\.cn)\//i.test(s)) return normalizeHttpUrl('https://' + s)
+  if (/^https?:\/\//i.test(s)) return normalizeHttpUrl(s)
+  if (/^(?:www\.|m\.)?bilibili\.com\//i.test(s)) return normalizeHttpUrl('https://' + s)
   const vid = findVideoId(s)
   if (vid?.bvid) return { kind: 'bilibili', bvid: vid.bvid, p: urlPartP(s), raw: s }
   if (vid?.aid) return { kind: 'bilibili', aid: vid.aid, p: urlPartP(s), raw: s }
-  if (vid?.short || /b23\.tv/i.test(s)) return { kind: 'bilibili-short', url: vid?.short || s, raw: s }
-  if (/bilibili\.com/i.test(s)) {
-    const bvid = s.match(/\b(BV[0-9A-Za-z]{10})\b/)?.[1]
-    const aid = s.match(/\bav(\d+)\b/i)?.[1]
-    if (bvid || aid) {
-      return {
-        kind: 'bilibili',
-        ...(bvid ? { bvid } : { aid: Number(aid) }),
-        p: urlPartP(s),
-        raw: s,
-      }
-    }
-    return { kind: 'bilibili-short', url: s, raw: s }
-  }
-  if (/^https?:\/\//i.test(s)) return normalizeUrlInput(s)
   if (/^[a-zA-Z]:[\\/]/.test(s) || s.startsWith('\\\\') || isAbsolute(s) || existsSync(s)) {
     return normalizePathInput(s)
   }
@@ -226,8 +251,21 @@ function textOf(value: any): string {
   }
 }
 
-function biliHeaders(): string {
-  return `Referer: https://www.bilibili.com/\r\nUser-Agent: ${UA}\r\n`
+function biliRequestHeaders(cookie = ''): Record<string, string> {
+  const headers: Record<string, string> = {
+    Referer: 'https://www.bilibili.com/',
+    'User-Agent': UA,
+  }
+  if (cookie.trim()) headers.Cookie = cookie.trim()
+  return headers
+}
+
+function assertLocalMedia(src: string) {
+  if (/^[a-z][a-z0-9+.-]*:/i.test(src) && !/^[a-zA-Z]:[\\/]/.test(src)) {
+    throw Object.assign(new Error('FFmpeg 只读取已通过安全校验下载的本地媒体文件'), {
+      kind: 'unsafe-url',
+    })
+  }
 }
 
 export function parseProbe(stderr: string): { durationSec: number | null; hasAudio: boolean } {
@@ -237,26 +275,14 @@ export function parseProbe(stderr: string): { durationSec: number | null; hasAud
   return { durationSec, hasAudio }
 }
 
-/** 探测时长与是否有音轨（本地文件与 URL 都用 ffmpeg -i 的 stderr）。 */
+/** 探测时长与是否有音轨：只接受本地文件（URL 必须先经 downloadGuardedMedia 落盘）。 */
 export async function probeMedia(
   run: RunFfmpeg,
   src: string,
-  { isBili = false, timeoutMs = 30000 }: { isBili?: boolean; timeoutMs?: number } = {},
+  { timeoutMs = 30000 }: { timeoutMs?: number } = {},
 ) {
-  const args = [
-    '-hide_banner',
-    ...(isBili ? ['-headers', biliHeaders()] : []),
-    ...(/^https?:/i.test(src)
-      ? ['-rw_timeout', String(timeoutMs * 1000), '-user_agent', UA]
-      : []),
-    '-i',
-    src,
-    '-t',
-    '0',
-    '-f',
-    'null',
-    '-',
-  ]
+  assertLocalMedia(src)
+  const args = ['-hide_banner', '-i', src, '-t', '0', '-f', 'null', '-']
   let stderr = ''
   try {
     const r = await run(args, { timeoutMs })
@@ -267,26 +293,22 @@ export async function probeMedia(
   return parseProbe(stderr)
 }
 
-/** 抽音轨 → 16kHz 单声道 PCM16 WAV（V2 内置 ASR 服务直接吃这个格式）。 */
+/** 抽音轨 → 16kHz 单声道 PCM16 WAV（V2 内置 ASR 服务直接吃这个格式）。只接受本地文件。 */
 export async function extractAudioWav(
   run: RunFfmpeg,
   src: string,
   {
-    isBili = false,
     timeoutMs = 300000,
     maxBytes = 30 * 1024 * 1024,
     maxSeconds = 900,
-  }: { isBili?: boolean; timeoutMs?: number; maxBytes?: number; maxSeconds?: number } = {},
+  }: { timeoutMs?: number; maxBytes?: number; maxSeconds?: number } = {},
 ) {
+  assertLocalMedia(src)
   const args = [
     '-hide_banner',
     '-loglevel',
     'error',
     '-nostdin',
-    ...(isBili ? ['-headers', biliHeaders()] : []),
-    ...(/^https?:/i.test(src)
-      ? ['-rw_timeout', String(timeoutMs * 1000), '-user_agent', UA]
-      : []),
     '-i',
     src,
     '-t',
@@ -319,26 +341,23 @@ export async function extractAudioWav(
   return buf
 }
 
-/** 从视频/流里抽一帧（JPEG）。失败返回 null，不抛。 */
+/** 从本地视频抽一帧（JPEG）。失败返回 null，不抛。 */
 export async function grabFrame(
   run: RunFfmpeg,
   src: string,
   at: number,
   {
     width = 512,
-    isBili = false,
     timeoutMs = 15000,
     maxBytes = 2 * 1024 * 1024,
-  }: { width?: number; isBili?: boolean; timeoutMs?: number; maxBytes?: number } = {},
+  }: { width?: number; timeoutMs?: number; maxBytes?: number } = {},
 ): Promise<Buffer | null> {
-  const remote = /^https?:/i.test(src)
+  assertLocalMedia(src)
   const args = [
     '-hide_banner',
     '-loglevel',
     'error',
     '-nostdin',
-    ...(isBili ? ['-headers', biliHeaders()] : []),
-    ...(remote ? ['-rw_timeout', String(timeoutMs * 1000), '-user_agent', UA] : []),
     '-ss',
     String(at),
     '-i',
@@ -366,6 +385,93 @@ export async function grabFrame(
   return null
 }
 
+/** 逐跳校验重定向并读取受大小上限约束的响应体；重定向到内网地址时由 fetchGuarded 直接拒绝。 */
+async function readResponseCapped(res: Response, maxBytes: number): Promise<Buffer> {
+  const tooBig = () => {
+    const err: any = new Error(`媒体超过下载上限 ${Math.max(1, Math.round(maxBytes / 1024 / 1024))}MB`)
+    err.code = 'TOO_BIG'
+    return classifyError(err)
+  }
+  const declared = Number(res.headers.get('content-length') || 0)
+  if (declared && declared > maxBytes) {
+    try {
+      await res.body?.cancel()
+    } catch {}
+    throw tooBig()
+  }
+  const chunks: Buffer[] = []
+  let total = 0
+  if (res.body) {
+    const reader = res.body.getReader()
+    try {
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) break
+        const buf = Buffer.from(value)
+        total += buf.length
+        if (total > maxBytes) {
+          try {
+            await reader.cancel()
+          } catch {}
+          throw tooBig()
+        }
+        chunks.push(buf)
+      }
+    } finally {
+      try {
+        reader.releaseLock()
+      } catch {}
+    }
+  } else {
+    const buf = Buffer.from(await res.arrayBuffer())
+    if (buf.length > maxBytes) throw tooBig()
+    chunks.push(buf)
+  }
+  return Buffer.concat(chunks)
+}
+
+const MEDIA_DOWNLOAD_MAX_BYTES = 512 * 1024 * 1024
+
+/** 通过 fetchGuarded 逐跳校验公网地址后下载媒体到本地，供 FFmpeg 读取（不在 FFmpeg 内直接访问 URL）。 */
+export async function downloadGuardedMedia(
+  url: string,
+  dest: string,
+  options: {
+    headers?: Record<string, string>
+    maxBytes?: number
+    timeoutMs?: number
+    fetchImpl?: typeof fetch
+  } = {},
+): Promise<{ path: string; bytes: number; contentType: string | null }> {
+  const maxBytes = Math.min(options.maxBytes ?? MEDIA_DOWNLOAD_MAX_BYTES, MEDIA_DOWNLOAD_MAX_BYTES)
+  const res = await fetchGuarded(url, {
+    timeoutMs: options.timeoutMs ?? 120000,
+    headers: options.headers,
+    fetchImpl: options.fetchImpl,
+  })
+  if (!res.ok) {
+    try {
+      await res.body?.cancel()
+    } catch {}
+    const err: any = new Error(`下载媒体失败: HTTP ${res.status}`)
+    err.status = res.status
+    throw classifyError(err)
+  }
+  const buf = await readResponseCapped(res, maxBytes)
+  mkdirSync(dirname(dest), { recursive: true })
+  const tmp = `${dest}.${process.pid}.${Date.now()}.${randomBytes(4).toString('hex')}.tmp`
+  try {
+    writeFileSync(tmp, buf)
+    renameSync(tmp, dest)
+  } catch (e) {
+    try {
+      rmSync(tmp, { force: true })
+    } catch {}
+    throw e
+  }
+  return { path: dest, bytes: buf.length, contentType: res.headers.get('content-type') || null }
+}
+
 /** 均匀取帧时间点（避开片头片尾）。 */
 export function frameTimes(durationSec: number, count = 6): number[] {
   const d = Number(durationSec) || 0
@@ -391,7 +497,12 @@ export function pickVideoStream(list: any[] = []): any | null {
 
 /* ---------------- B 站接口（公开 Web API，可选 Cookie） ---------------- */
 
-async function biliJson(path: string, params: Record<string, any>, cookie = ''): Promise<any> {
+async function biliJson(
+  path: string,
+  params: Record<string, any>,
+  cookie = '',
+  options: { fetchImpl?: typeof fetch } = {},
+): Promise<any> {
   const url = new URL('https://api.bilibili.com' + path)
   for (const [k, v] of Object.entries(params)) {
     if (v !== undefined && v !== null && v !== '') url.searchParams.set(k, String(v))
@@ -401,7 +512,8 @@ async function biliJson(path: string, params: Record<string, any>, cookie = ''):
     Referer: 'https://www.bilibili.com/',
   }
   if (cookie.trim()) headers.Cookie = cookie.trim()
-  const res = await fetch(url, { headers, signal: AbortSignal.timeout(15000) })
+  const fetchImpl = options.fetchImpl ?? fetch
+  const res = await fetchImpl(url, { headers, signal: AbortSignal.timeout(15000) })
   if (!res.ok) {
     const err: any = new Error(`B站接口 HTTP ${res.status}`)
     err.status = res.status
@@ -412,21 +524,73 @@ async function biliJson(path: string, params: Record<string, any>, cookie = ''):
   return data.data
 }
 
-export async function resolveBiliShort(url: string): Promise<string> {
-  const res = await fetch(url, {
-    redirect: 'manual',
-    headers: { 'User-Agent': UA },
-    signal: AbortSignal.timeout(10000),
-  })
-  const loc = res.headers.get('location')
-  if (loc) return new URL(loc, url).toString()
-  const final = res.url
-  if (final && final !== url) return final
-  throw new Error('短链未能解析')
+/**
+ * 解析 B 站短链：仅接受 B 站短链 / B 站域名，逐跳校验公网地址并确认跳转后仍是 B 站域名。
+ * 不再把任意 URL 交给 fetch 自动跟随，避免 `?b23.tv` 之类的输入把请求引向内网。
+ */
+export async function resolveBiliShort(
+  url: string,
+  options: { fetchImpl?: typeof fetch; timeoutMs?: number; maxHops?: number } = {},
+): Promise<string> {
+  const fetchImpl = options.fetchImpl ?? fetch
+  const timeoutMs = options.timeoutMs ?? 10000
+  const maxHops = options.maxHops ?? 5
+  let current = String(url || '').trim()
+  if (/^(?:b23\.tv|bili2233\.cn)\//i.test(current)) current = 'https://' + current
+  for (let hop = 0; hop <= maxHops; hop++) {
+    let parsed: URL
+    try {
+      parsed = new URL(current)
+    } catch {
+      throw new Error('短链地址无效')
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new Error('短链只支持 http/https')
+    }
+    const host = bareHost(parsed.hostname)
+    if (hop === 0 && !SHORT_LINK_HOSTS.has(host) && !isBiliHost(host)) {
+      throw new Error('不是 B 站短链')
+    }
+    await assertPublicUrl(current)
+    let res: Response
+    try {
+      res = await fetchImpl(current, {
+        redirect: 'manual',
+        headers: { 'User-Agent': UA },
+        signal: AbortSignal.timeout(timeoutMs),
+      })
+    } catch (e: any) {
+      throw new Error(`短链解析失败: ${e?.message || e}`)
+    }
+    const loc = res.headers.get('location')
+    if (loc) {
+      try {
+        await res.body?.cancel()
+      } catch {}
+      const next = new URL(loc, current).href
+      const nextHost = bareHost(new URL(next).hostname)
+      if (!SHORT_LINK_HOSTS.has(nextHost) && !isBiliHost(nextHost)) {
+        throw new Error('短链跳转到了非 B 站地址')
+      }
+      if (isBiliHost(nextHost) && findVideoId(next)) return next
+      current = next
+      continue
+    }
+    const finalUrl = res.url && res.url !== current ? res.url : current
+    const finalHost = bareHost(new URL(finalUrl).hostname)
+    if (isBiliHost(finalHost) && findVideoId(finalUrl)) return finalUrl
+    if (hop > 0 && isBiliHost(finalHost)) return finalUrl
+    throw new Error('短链未能解析')
+  }
+  throw new Error('短链重定向次数太多')
 }
 
-export async function biliView({ bvid, aid }: { bvid?: string; aid?: number }, cookie = '') {
-  const data = await biliJson('/x/web-interface/view', { bvid, aid }, cookie)
+export async function biliView(
+  { bvid, aid }: { bvid?: string; aid?: number },
+  cookie = '',
+  options: { fetchImpl?: typeof fetch } = {},
+) {
+  const data = await biliJson('/x/web-interface/view', { bvid, aid }, cookie, options)
   return {
     bvid: String(data?.bvid || bvid || ''),
     aid: Number(data?.aid) || aid || 0,
@@ -463,17 +627,19 @@ function formatSubtitle(body: any): string {
 export async function biliSubtitle(
   { bvid, cid }: { bvid: string; cid: number },
   cookie = '',
+  options: { fetchImpl?: typeof fetch } = {},
 ): Promise<{ text: string; language: string | null }> {
-  const data = await biliJson('/x/player/v2', { bvid, cid }, cookie)
+  const data = await biliJson('/x/player/v2', { bvid, cid }, cookie, options)
   const list = data?.subtitle?.subtitles || []
   if (!Array.isArray(list) || !list.length) return { text: '', language: null }
   const picked = list.find((s: any) => /zh/i.test(String(s?.lan || ''))) || list[0]
   let url = String(picked?.subtitle_url || '')
   if (!url) return { text: '', language: null }
   if (url.startsWith('//')) url = 'https:' + url
-  const res = await fetch(url, {
+  const res = await fetchGuarded(url, {
     headers: { 'User-Agent': UA, Referer: 'https://www.bilibili.com/' },
-    signal: AbortSignal.timeout(15000),
+    timeoutMs: 15000,
+    fetchImpl: options.fetchImpl,
   })
   if (!res.ok) return { text: '', language: null }
   const json: any = await res.json()
@@ -483,11 +649,13 @@ export async function biliSubtitle(
 export async function biliPlayurl(
   { bvid, cid }: { bvid: string; cid: number },
   cookie = '',
+  options: { fetchImpl?: typeof fetch } = {},
 ): Promise<{ video: any[]; audio: any[] }> {
   const data = await biliJson(
     '/x/player/playurl',
     { bvid, cid, qn: 32, fnval: 16, fourk: 0 },
     cookie,
+    options,
   )
   const video = (data?.dash?.video || []).map((v: any) => ({
     baseUrl: v?.baseUrl || v?.base_url || '',
@@ -509,12 +677,17 @@ export interface EngineOptions {
   ctx: any
   log?: (message: string) => void
   cache: any
+  /** 可选：仅供测试注入受控 fetch；生产默认使用带逐跳公网校验的 fetchGuarded。 */
+  fetchImpl?: typeof fetch
 }
 
-export function createEngine({ ctx, log = () => {}, cache }: EngineOptions) {
+export function createEngine({ ctx, log = () => {}, cache, fetchImpl }: EngineOptions) {
   const s = () => ctx.config || {}
   const full = () => ctx.root?.config || {}
   let lastError: { at: string; message: string } | null = null
+  const mediaDir = () => ctx.dataDir('media')
+  const tempMediaPath = (key8: string, tag: string) =>
+    join(mediaDir(), `${key8}-${tag}-${randomBytes(6).toString('hex')}.bin`)
 
   const ffmpegOf = (): any => ctx.ffmpeg || (typeof ctx.get === 'function' ? ctx.get('ffmpeg') : null)
 
@@ -536,16 +709,13 @@ export function createEngine({ ctx, log = () => {}, cache }: EngineOptions) {
   const cookie = () => String(s().biliCookie || '')
 
   async function cacheIdentity(inp: NormalizedInput): Promise<string> {
-    if (inp.kind === 'bilibili-short') {
-      try {
-        const real = await resolveBiliShort(inp.url || '')
-        return cacheIdentity(normalizeInput(real))
-      } catch {
-        return `short:${inp.url}`
-      }
-    }
+    // 短链在进入这里之前已解析为 bilibili 输入；这里不再发起网络请求。
+    if (inp.kind === 'bilibili-short') return `short:${inp.url}`
     if (inp.kind === 'bilibili') return `bili:${inp.bvid || 'av' + inp.aid}:p${inp.p || 1}`
-    if (inp.kind === 'qq-voice') return `ptt:${inp.messageId}`
+    if (inp.kind === 'qq-voice') {
+      // 平台与机器人选择都纳入身份：显式 bot 与未指定 bot 的结果互不复用，避免跨 bot 串用缓存。
+      return `ptt:${inp.platform || '*'}:${inp.botId || '*'}:${inp.messageId}`
+    }
     if (inp.kind === 'local') {
       let extra = ''
       try {
@@ -573,18 +743,20 @@ export function createEngine({ ctx, log = () => {}, cache }: EngineOptions) {
       e.code = 'TOO_LONG'
       throw classifyError(e)
     }
-    if (inp.kind === 'local' && c.maxSizeMB > 0) {
+    let size: number | null = Number(meta.sizeBytes) > 0 ? Number(meta.sizeBytes) : null
+    if (inp.kind === 'local') {
+      // 本地文件按当前实际大小校验（缓存命中路径也走这里，限额变化会立即生效）。
       try {
-        const size = statSync(inp.path as string).size
-        if (size > c.maxSizeMB * 1024 * 1024) {
-          const e: any = new Error(`文件 ${(size / 1024 / 1024).toFixed(1)}MB 超过上限 ${c.maxSizeMB}MB`)
-          e.code = 'TOO_BIG'
-          throw classifyError(e)
-        }
-        meta.sizeBytes = size
+        size = statSync(inp.path as string).size
       } catch (e: any) {
-        if (e.code === 'TOO_BIG' || e.code === 'ENOENT') throw e
+        if (e.code === 'ENOENT') throw e
       }
+    }
+    if (size != null) meta.sizeBytes = size
+    if (size != null && c.maxSizeMB > 0 && size > c.maxSizeMB * 1024 * 1024) {
+      const e: any = new Error(`文件 ${(size / 1024 / 1024).toFixed(1)}MB 超过上限 ${c.maxSizeMB}MB`)
+      e.code = 'TOO_BIG'
+      throw classifyError(e)
     }
   }
 
@@ -596,29 +768,51 @@ export function createEngine({ ctx, log = () => {}, cache }: EngineOptions) {
     return kws.some((k) => String(text || '').includes(k))
   }
 
-  async function grabFrames(inp: NormalizedInput, meta: any, times: number[]) {
+  async function grabFrames(
+    inp: NormalizedInput,
+    meta: any,
+    times: number[],
+    tempPath: (tag: string) => string,
+  ) {
     const c = s()
     const { run } = makeRunner()
     const opts = { width: Number(c.frameWidth) || 512, timeoutMs: 15000 }
-    let src = inp.path || inp.url || ''
-    let isBili = false
+    let src = ''
     if (inp.kind === 'bilibili') {
       const info = meta.__info
-      const play = await biliPlayurl({ bvid: info.bvid, cid: meta.__cid || info.cid }, cookie())
+      const play = await biliPlayurl({ bvid: info.bvid, cid: meta.__cid || info.cid }, cookie(), { fetchImpl })
       const stream = pickVideoStream(play.video)
       if (!stream?.baseUrl) {
         const e: any = new Error('playurl 没有可用视频流')
         e.kind = 'no-stream'
         throw classifyError(e)
       }
-      src = stream.baseUrl
-      isBili = true
+      const dl = await downloadGuardedMedia(stream.baseUrl, tempPath('video'), {
+        headers: biliRequestHeaders(cookie()),
+        maxBytes: Math.min(MEDIA_DOWNLOAD_MAX_BYTES, 300 * 1024 * 1024),
+        timeoutMs: 180000,
+        fetchImpl,
+      })
+      src = dl.path
       meta.width = stream.width || null
       meta.height = stream.height || null
+    } else if (inp.kind === 'local') {
+      src = inp.path as string
+    } else if (inp.kind === 'url') {
+      src = String(meta.__localPath || '')
+      if (!src) {
+        const e: any = new Error('远程视频尚未通过安全下载，无法抽帧')
+        e.kind = 'no-stream'
+        throw classifyError(e)
+      }
+    } else {
+      const e: any = new Error(`该输入类型不支持抽帧: ${inp.kind}`)
+      e.kind = 'no-stream'
+      throw classifyError(e)
     }
     const frames: Array<{ tSec: number; buf: Buffer | null }> = []
     for (const t of times) {
-      frames.push({ tSec: t, buf: await grabFrame(run, src, t, { ...opts, isBili }) })
+      frames.push({ tSec: t, buf: await grabFrame(run, src, t, opts) })
     }
     if (!frames.some((f) => f.buf)) {
       const e: any = new Error('所有抽帧都失败')
@@ -639,7 +833,15 @@ export function createEngine({ ctx, log = () => {}, cache }: EngineOptions) {
     })
   }
 
-  async function runVisual(inp: NormalizedInput, meta: any, key8: string, options: any, tried: any[], chosen: Set<string>) {
+  async function runVisual(
+    inp: NormalizedInput,
+    meta: any,
+    key8: string,
+    options: any,
+    tried: any[],
+    chosen: Set<string>,
+    tempPath: (tag: string) => string,
+  ) {
     const c = s()
     const ff = makeRunner()
     if (!ff.available) {
@@ -653,7 +855,12 @@ export function createEngine({ ctx, log = () => {}, cache }: EngineOptions) {
     const t0 = Date.now()
     let frames: Array<{ tSec: number; buf: Buffer | null }>
     try {
-      frames = await grabFrames(inp, meta, frameTimes(meta.durationSec, Number(c.frameCount) || 6))
+      frames = await grabFrames(
+        inp,
+        meta,
+        frameTimes(meta.durationSec, Number(c.frameCount) || 6),
+        tempPath,
+      )
     } catch (e: any) {
       tried.push({ route: 'frames', ok: false, note: e.message, ms: Date.now() - t0 })
       return null
@@ -689,7 +896,14 @@ export function createEngine({ ctx, log = () => {}, cache }: EngineOptions) {
     return { description, frames: outFrames }
   }
 
-  async function runAsr(inp: NormalizedInput, meta: any, options: any, tried: any[], chosen: Set<string>) {
+  async function runAsr(
+    inp: NormalizedInput,
+    meta: any,
+    options: any,
+    tried: any[],
+    chosen: Set<string>,
+    tempPath: (tag: string) => string,
+  ) {
     const c = s()
     const ff = makeRunner()
     if (!ff.available) {
@@ -707,19 +921,27 @@ export function createEngine({ ctx, log = () => {}, cache }: EngineOptions) {
     try {
       if (inp.kind === 'bilibili') {
         const info = meta.__info
-        const play = await biliPlayurl({ bvid: info.bvid, cid: meta.__cid || info.cid }, cookie())
+        const play = await biliPlayurl({ bvid: info.bvid, cid: meta.__cid || info.cid }, cookie(), { fetchImpl })
         const audio = [...play.audio].sort((a, b) => (a.bandwidth || 0) - (b.bandwidth || 0))[0]
         if (!audio?.baseUrl) {
           const e: any = new Error('playurl 没有可用音轨')
           e.kind = 'no-audio'
           throw classifyError(e)
         }
-        wav = await extractAudioWav(ff.run, audio.baseUrl, {
-          isBili: true,
-          maxSeconds,
+        const dl = await downloadGuardedMedia(audio.baseUrl, tempPath('audio'), {
+          headers: biliRequestHeaders(cookie()),
+          maxBytes: Math.min(MEDIA_DOWNLOAD_MAX_BYTES, 200 * 1024 * 1024),
+          timeoutMs: 180000,
+          fetchImpl,
         })
+        wav = await extractAudioWav(ff.run, dl.path, { maxSeconds })
       } else {
-        const src = (inp.kind === 'local' ? inp.path : inp.url) as string
+        const src = (inp.kind === 'local' ? inp.path : meta.__localPath) as string
+        if (!src) {
+          const e: any = new Error('远程视频尚未通过安全下载，无法转写')
+          e.kind = 'no-stream'
+          throw classifyError(e)
+        }
         if (inp.kind === 'local' || inp.kind === 'url') {
           if (meta.hasAudio === false) {
             const e: any = new Error('该文件没有音轨')
@@ -785,15 +1007,39 @@ export function createEngine({ ctx, log = () => {}, cache }: EngineOptions) {
   async function understand(input: any, options: any = {}) {
     const c = s()
     if (c.enabled === false) throw new Error('视频理解已关闭')
-    const inp = normalizeInput(input)
     const chosen = new Set<string>()
     const tried: any[] = []
+    const tempFiles: string[] = []
     try {
+      const parsed = normalizeInput(input)
+      const originalRaw = parsed.raw
+      let inp = parsed
+      if (inp.kind === 'bilibili-short') {
+        // 生成缓存键之前解析短链并更新实际处理输入，后续进入和 BV 输入相同的元数据 / 字幕路径。
+        const realUrl = await resolveBiliShort(inp.url || '', { fetchImpl })
+        const resolved = normalizeInput(realUrl)
+        if (resolved.kind !== 'bilibili') {
+          const e: any = new Error('短链未指向可识别的 B 站视频')
+          e.code = 'NO_RESULT'
+          throw classifyError(e)
+        }
+        // 保留原始短链用于结果展示。
+        inp = { ...resolved, raw: originalRaw }
+      }
       const identity = await cacheIdentity(inp)
       const key8 = resultCacheKey(identity, c, options)
       if (c.cacheEnabled !== false) {
         const hit = cache.get(key8, (Number(c.cacheTtlHours) || 0) * 3600)
-        if (hit) return hit
+        if (hit) {
+          // 缓存键不含时长/体积限额：命中返回前按当前限额与当前文件大小重新校验。
+          limitsCheck(hit.meta || {}, inp)
+          return hit
+        }
+      }
+      const tempPath = (tag: string) => {
+        const p = tempMediaPath(key8, tag)
+        tempFiles.push(p)
+        return p
       }
 
       const meta: any = {
@@ -809,7 +1055,7 @@ export function createEngine({ ctx, log = () => {}, cache }: EngineOptions) {
       const ff = makeRunner()
       if (inp.kind === 'bilibili') {
         meta.platform = 'bilibili'
-        const info = await biliView({ bvid: inp.bvid, aid: inp.aid }, cookie())
+        const info = await biliView({ bvid: inp.bvid, aid: inp.aid }, cookie(), { fetchImpl })
         const pageIndex = Math.max(0, Math.min(info.pages.length - 1, (Number(inp.p) || 1) - 1))
         const page = info.pages[pageIndex]
         const cid = page?.cid || info.cid
@@ -835,9 +1081,22 @@ export function createEngine({ ctx, log = () => {}, cache }: EngineOptions) {
       } else if (inp.kind === 'url') {
         meta.platform = 'url'
         meta.sourceUrl = inp.url
-        await assertPublicUrl(inp.url as string) // SSRF 防护：挡内网地址
         if (ff.available) {
-          const p = await probeMedia(ff.run, inp.url as string)
+          // SSRF 防护：逐跳校验公网地址并下载到本地，FFmpeg 只读取本地文件，不会自行跟随重定向。
+          const maxBytes =
+            c.maxSizeMB > 0
+              ? Math.min(c.maxSizeMB * 1024 * 1024, MEDIA_DOWNLOAD_MAX_BYTES)
+              : MEDIA_DOWNLOAD_MAX_BYTES
+          const dl = await downloadGuardedMedia(inp.url as string, tempPath('source'), {
+            headers: { 'User-Agent': UA },
+            maxBytes,
+            timeoutMs: 120000,
+            fetchImpl,
+          })
+          meta.__localPath = dl.path
+          meta.sizeBytes = dl.bytes
+          meta.mime = dl.contentType
+          const p = await probeMedia(ff.run, dl.path)
           meta.durationSec = p.durationSec
           meta.hasAudio = p.hasAudio
         }
@@ -860,6 +1119,7 @@ export function createEngine({ ctx, log = () => {}, cache }: EngineOptions) {
             const sub = await biliSubtitle(
               { bvid: meta.__info.bvid, cid: meta.__cid || meta.__info.cid },
               cookie(),
+              { fetchImpl },
             )
             if (sub.text) {
               transcript = { text: sub.text, source: 'subtitle', language: sub.language, segments: [] }
@@ -874,7 +1134,7 @@ export function createEngine({ ctx, log = () => {}, cache }: EngineOptions) {
         }
         // 2) ASR（无字幕时）
         if (!transcript.text && c.preferAsr !== false) {
-          const r = await runAsr(inp, meta, options, tried, chosen)
+          const r = await runAsr(inp, meta, options, tried, chosen, tempPath)
           if (r) transcript = { text: r.text, source: 'asr', language: r.language, segments: [] }
         }
         // 3) 抽帧 + VLM：显式 needsVisual / 关键词命中 / 全无文字兜底
@@ -883,7 +1143,7 @@ export function createEngine({ ctx, log = () => {}, cache }: EngineOptions) {
           keywordHit(`${meta.title || ''} ${meta.author || ''}`) ||
           (!transcript.text && c.autoVisual !== false)
         if (wantVisual) {
-          const r = await runVisual(inp, meta, key8, options, tried, chosen)
+          const r = await runVisual(inp, meta, key8, options, tried, chosen, tempPath)
           if (r) visual = { description: r.description, frames: r.frames }
         }
       }
@@ -933,6 +1193,12 @@ export function createEngine({ ctx, log = () => {}, cache }: EngineOptions) {
     } catch (e: any) {
       lastError = { at: new Date().toISOString(), message: classifyError(e).message }
       throw e
+    } finally {
+      for (const file of tempFiles) {
+        try {
+          rmSync(file, { force: true })
+        } catch {}
+      }
     }
   }
 
@@ -993,8 +1259,11 @@ export function createEngine({ ctx, log = () => {}, cache }: EngineOptions) {
     if (inp.kind === 'bilibili' || inp.kind === 'bilibili-short') {
       try {
         const real =
-          inp.kind === 'bilibili-short' ? normalizeInput(await resolveBiliShort(inp.url as string)) : inp
-        const info = await biliView({ bvid: real.bvid, aid: real.aid }, cookie())
+          inp.kind === 'bilibili-short'
+            ? normalizeInput(await resolveBiliShort(inp.url as string, { fetchImpl }))
+            : inp
+        if (real.kind !== 'bilibili') throw new Error('短链未指向可识别的 B 站视频')
+        const info = await biliView({ bvid: real.bvid, aid: real.aid }, cookie(), { fetchImpl })
         durationSec = Number(info.duration) || null
         hasSubtitle = c.preferSubtitle !== false
       } catch {
@@ -1002,18 +1271,20 @@ export function createEngine({ ctx, log = () => {}, cache }: EngineOptions) {
       }
     } else {
       if (inp.kind === 'url') {
+        // 预估阶段只校验地址合法性，不拉取远程媒体：URL 不会交给 FFmpeg 读取。
         try {
           await assertPublicUrl(inp.url as string)
         } catch (e: any) {
           return { input: { kind: inp.kind, raw: inp.raw }, error: `无法访问该地址: ${classifyError(e).message}` }
         }
-      }
-      const ff = makeRunner()
-      if (ff.available) {
-        try {
-          const p = await probeMedia(ff.run, (inp.path || inp.url) as string, { timeoutMs: 15000 })
-          durationSec = p.durationSec
-        } catch {}
+      } else if (inp.kind === 'local') {
+        const ff = makeRunner()
+        if (ff.available) {
+          try {
+            const p = await probeMedia(ff.run, inp.path as string, { timeoutMs: 15000 })
+            durationSec = p.durationSec
+          } catch {}
+        }
       }
     }
     const ff = makeRunner().available
@@ -1058,14 +1329,16 @@ export function createEngine({ ctx, log = () => {}, cache }: EngineOptions) {
     }
   }
 
-  /** 清缓存（连带帧文件目录）。 */
+  /** 清缓存（连带帧文件与临时媒体目录）。 */
   function clearCache() {
     cache.clear()
-    try {
-      const dir = ctx.dataDir('frames')
-      for (const n of readdirSync(dir)) rmSync(join(dir, n), { recursive: true, force: true })
-    } catch {
-      /* 目录不存在就算了 */
+    for (const name of ['frames', 'media']) {
+      try {
+        const dir = ctx.dataDir(name)
+        for (const n of readdirSync(dir)) rmSync(join(dir, n), { recursive: true, force: true })
+      } catch {
+        /* 目录不存在就算了 */
+      }
     }
     return { ok: true }
   }

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { BUILTINS } from '../../packages/index.ts'
 import { apply, isInputRejection } from '../../packages/modules/input-rejection-notice/index.ts'
 
-function fakeCtx({ enabled = true, owners } = {}) {
+function fakeCtx({ enabled = true, owners, modules, chatOfSession, sendTextImpl } = {}) {
   const listeners = new Map()
   const dispose = []
   const sends = []
@@ -17,7 +17,11 @@ function fakeCtx({ enabled = true, owners } = {}) {
           { platform: 'qq', userId: '10002', botId: 'bot1', role: 4 },
           { platform: 'qq', userId: '99999', botId: 'bot2', role: 5 },
         ],
+        ...(modules ? { modules } : {}),
       },
+    },
+    text: {
+      sent: (receipt) => receipt === true,
     },
     harness: {
       on(event, fn) {
@@ -26,10 +30,17 @@ function fakeCtx({ enabled = true, owners } = {}) {
       },
     },
     chat: {
-      chatOfSession: (id) => (id === 's1' ? 'group:123#qq/bot1' : ''),
+      chatOfSession: (id) =>
+        chatOfSession
+          ? chatOfSession(id)
+          : id === 's1'
+            ? 'group:123#qq/bot1'
+            : id === 's2'
+              ? 'group:456#qq/bot2'
+              : '',
       async sendText(room, text) {
         sends.push({ room, text })
-        return true
+        return sendTextImpl ? sendTextImpl(room, text, sends.length) : true
       },
     },
     logger: {
@@ -134,4 +145,62 @@ test('input-rejection-notice：不同会话交错失败会清零，总开关关�
   await new Promise((r) => setTimeout(r, 0))
   assert.equal(g.sends.length, 0)
   assert.ok(g.logs.some((l) => l.includes('连续遭遇输入内容拒绝')))
+})
+test('input-rejection-notice：排队回执不算送达；受管账号只通知账号主人，不通知全局主人', async () => {
+  const f = fakeCtx({
+    owners: [
+      { platform: 'qq', userId: '10001', botId: 'bot1', role: 5 },
+      { platform: 'qq', userId: '20001', role: 5 },
+      { platform: 'qq', userId: '99999', botId: 'bot2', role: 5 },
+    ],
+    modules: { 'adapter-onebot': { instanceBotIds: ['bot1'] } },
+    sendTextImpl: () => ({ queued: true }),
+  })
+  apply(f.ctx)
+  const s = { id: 's1' }
+  f.emits(s, rejection(1))
+  f.emits(s, rejection(2))
+  await new Promise((r) => setTimeout(r, 0))
+  // bot1 是受管账号：只通知绑定了 bot1 的主人，不再通知无 botId 的全局主人
+  assert.deepEqual(
+    f.sends.map((x) => x.room),
+    ['private:10001#qq/bot1'],
+  )
+  // queued 回执没有真正送达，应记录未送达告警
+  assert.ok(f.logs.some((l) => l.includes('未送达')))
+
+  // 非受管账号 bot2：兼容无 botId 的全局主人
+  const g = fakeCtx({
+    owners: [
+      { platform: 'qq', userId: '10001', botId: 'bot1', role: 5 },
+      { platform: 'qq', userId: '20001', role: 5 },
+      { platform: 'qq', userId: '99999', botId: 'bot2', role: 5 },
+    ],
+    modules: { 'adapter-onebot': { instanceBotIds: ['bot1'] } },
+  })
+  apply(g.ctx)
+  const s2 = { id: 's2' }
+  g.emits(s2, rejection(1))
+  g.emits(s2, rejection(2))
+  await new Promise((r) => setTimeout(r, 0))
+  assert.deepEqual(
+    g.sends.map((x) => x.room).sort(),
+    ['private:20001#qq/bot2', 'private:99999#qq/bot2'],
+  )
+})
+
+test('input-rejection-notice：模块销毁后发送循环立即停止，不再通知后续主人', async () => {
+  const f = fakeCtx({
+    sendTextImpl: (room) => {
+      if (room.includes('10001')) f.dispose()
+      return true
+    },
+  })
+  apply(f.ctx)
+  const s = { id: 's1' }
+  f.emits(s, rejection(1))
+  f.emits(s, rejection(2))
+  await new Promise((r) => setTimeout(r, 0))
+  assert.equal(f.sends.length, 1)
+  assert.ok(f.sends[0].room.includes('10002') === false)
 })

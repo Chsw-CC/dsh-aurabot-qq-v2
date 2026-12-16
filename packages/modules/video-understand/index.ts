@@ -9,8 +9,9 @@
 import type { PluginContext } from '../../../src/types/plugin/ctx.ts'
 import { Schema } from '../../sdk/index.ts'
 import { defineTool, str, bool, type ToolContentBlock } from '../../../src/tools/index.ts'
+import { groupOwnerTools } from '../../../src/chat/policy/rules/access.ts'
 import { createCache } from './cache.ts'
-import { createEngine } from './engine.ts'
+import { createEngine, normalizeInput } from './engine.ts'
 
 export const name = '视频理解'
 export const version = '2.0.0'
@@ -55,6 +56,27 @@ export const config = Schema.object({
   cacheMaxEntries: Schema.number().min(10).max(10000).step(10).default(200).title('缓存条数上限'),
 })
 
+function isLocalSource(source: string): boolean {
+  try {
+    return normalizeInput(source).kind === 'local'
+  } catch {
+    return false
+  }
+}
+
+/** 与 chat-tools 的 mayReadFile 保持同一套会话授权：主人私聊 / 主人发起的回合 / 群主人工具成员模式。 */
+function mayReadLocalMedia(ctx: PluginContext, where: any): boolean {
+  if (!where) return false
+  if (where.level === 'full' || ctx.turnFromOwner?.(where.sessionId)) return true
+  const chat = where.chat
+  if (!chat || chat.kind !== 'group') return false
+  const group = {
+    ...chat,
+    groupId: chat.groupId || (where.target?.type === 'group' ? where.target?.id : ''),
+  }
+  return groupOwnerTools(ctx.root.config, group) === 'members'
+}
+
 export function apply(ctx: PluginContext) {
   const cache = createCache({ dir: ctx.dataDir('cache'), log: (m) => ctx.logger.warn(m) })
   const engine = createEngine({ ctx, log: (m) => ctx.logger.info(m), cache })
@@ -94,6 +116,9 @@ export function apply(ctx: PluginContext) {
           execute: async ({ source, needsVisual, saveFrames }) => {
             const target = String(source || '').trim()
             if (!target) return { ok: false, message: '请提供视频来源（BV 号 / 链接 / 本地路径）' }
+            if (isLocalSource(target) && !mayReadLocalMedia(ctx, where)) {
+              return { ok: false, message: '当前会话没有读取本地文件的权限' }
+            }
             try {
               const r = await engine.understand(target, {
                 needsVisual: needsVisual === true,

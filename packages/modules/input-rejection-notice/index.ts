@@ -7,7 +7,7 @@
 // - 发送走 ctx.chat.sendText，由外层（发送开关 / 出站策略）统一把关，模块不自己拼 OneBot 调用。
 import type { PluginContext } from '../../../src/types/plugin/ctx.ts'
 import { roomOf, roomKey } from '../../../src/core/bot/room.ts'
-import { ownersOn } from '../../../src/core/config/owners.ts'
+import { accountOwners } from '../../../src/core/config/owners.ts'
 
 export const name = '连续输入拒绝提醒'
 export const description = '聊天连续被网关输入拒绝时提醒主人，不删除历史或自动重试'
@@ -69,18 +69,21 @@ export function apply(ctx: PluginContext) {
         `可在 Aurabot 面板里重开这个聊天，旧对话仍可查看；如果新对话也被拒，需要检查当前输入或网关规则。` +
         `没有自动重试或删除消息。`
       let delivered = false
-      for (const userId of ownersOn(cfg, room.platform, room.botId)) {
+      // 与 isOwnerOf 使用同一套账号归属规则：受管账号下，全局主人不会收到本 bot 房间的通知。
+      for (const owner of accountOwners(cfg, room.platform, room.botId)) {
+        if (disposed) return
         try {
           const sent = await ctx.chat.sendText(
             roomKey({
               platform: room.platform,
               botId: room.botId,
               type: 'private',
-              id: userId,
+              id: owner.userId,
             }),
             text,
           )
-          if (sent) delivered = true
+          // sendText 可能返回排队回执，只有 ctx.text.sent 认可的回执才算真正送达。
+          if (ctx.text.sent(sent)) delivered = true
         } catch {}
       }
       if (delivered) notified++

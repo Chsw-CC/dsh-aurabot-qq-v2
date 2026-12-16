@@ -12,6 +12,8 @@ import { createCache, cacheKey } from '../../packages/modules/video-understand/c
 import {
   createEngine,
   normalizeInput,
+  isBiliShortUrl,
+  resolveBiliShort,
   resultCacheKey,
   frameTimes,
   pickVideoStream,
@@ -128,8 +130,8 @@ test('video-understand：已注册为内置插件，且入口可应用并暴露�
   const status = routes.find((r) => r.path === '/video-understand/status').fn()
   assert.equal(status.ok, true)
   assert.equal(status.status.cache.entries, 0)
+  assert.equal(existsSync(data), true)
   rmSync(base, { recursive: true, force: true })
-  assert.ok(existsSync(data) === false || true)
 })
 
 test('video-understand：输入归一覆盖 BV/av/B站链接/短链/本地/URL/QQ语音', () => {
@@ -146,6 +148,19 @@ test('video-understand：输入归一覆盖 BV/av/B站链接/短链/本地/URL/Q
   assert.equal(normalizeInput('https://b23.tv/abc123').kind, 'bilibili-short')
   assert.equal(normalizeInput('/tmp/whatever.mp4').kind, 'local')
   assert.equal(normalizeInput('https://example.com/v.mp4').kind, 'url')
+  // 对象形 {url}/{src} 与字符串 URL 共用同一套 B 站 / 短链识别
+  const objBili = normalizeInput({ url: 'https://www.bilibili.com/video/BV1xx411c7mD?p=2' })
+  assert.equal(objBili.kind, 'bilibili')
+  assert.equal(objBili.bvid, 'BV1xx411c7mD')
+  assert.equal(objBili.p, 2)
+  assert.equal(normalizeInput({ src: 'https://b23.tv/abc123' }).kind, 'bilibili-short')
+  assert.equal(normalizeInput({ url: 'https://example.com/v.mp4' }).kind, 'url')
+  assert.throws(() => normalizeInput({ url: 'file:///etc/passwd' }), /不支持的 URL 协议/)
+  // 仅按 hostname 精确匹配短链，子串 b23.tv 不会把内网地址误判为短链
+  assert.equal(isBiliShortUrl('https://b23.tv/abc123'), true)
+  assert.equal(isBiliShortUrl('http://127.0.0.1:8080/?b23.tv'), false)
+  assert.equal(isBiliShortUrl('https://b23.tv.evil.example/abc'), false)
+  assert.equal(normalizeInput('http://127.0.0.1:8080/?b23.tv').kind, 'url')
   const voice = normalizeInput({ messageId: 12345, botId: 'b1', platform: 'qq' })
   assert.equal(voice.kind, 'qq-voice')
   assert.equal(voice.messageId, 12345)
@@ -327,5 +342,218 @@ test('video-understand：真实 ffmpeg 探测、抽音轨与抽帧链路', async
   assert.equal(asks[0].images.length, expectedFrames)
   assert.ok(asks[0].images.every((i) => i.mediaType === 'image/jpeg' && i.data.length > 100))
   assert.equal(r.visual.frames.filter((f) => f.path && existsSync(f.path)).length >= 1, true)
+  rmSync(base, { recursive: true, force: true })
+})
+test('video-understand：短链解析仅接受 B 站域名，非 B 站地址直接拒绝且不发请求', async () => {
+  let calls = 0
+  const stub = async () => {
+    calls++
+    return new Response(null, { status: 302, headers: { location: 'https://www.bilibili.com/video/BV1xx411c7mD' } })
+  }
+  await assert.rejects(() => resolveBiliShort('http://127.0.0.1:8080/?b23.tv', { fetchImpl: stub }), /不是 B 站短链/)
+  await assert.rejects(() => resolveBiliShort('https://example.com/video', { fetchImpl: stub }), /不是 B 站短链/)
+  assert.equal(calls, 0)
+})
+
+test('video-understand：QQ 语音缓存身份包含平台与机器人，跨 bot / 未指定 bot 不复用缓存', async () => {
+  const base = tmp()
+  const calls = []
+  const bots = [
+    {
+      id: 'A',
+      platform: 'qq',
+      internal: async (action, params) => {
+        calls.push(['A', action, params.message_id])
+        return { text: 'A 的转写' }
+      },
+    },
+    {
+      id: 'B',
+      platform: 'qq',
+      internal: async (action, params) => {
+        calls.push(['B', action, params.message_id])
+        return { text: 'B 的转写' }
+      },
+    },
+  ]
+  const { ctx } = fakeCtx({ base, overrides: { bots: { list: () => bots } } })
+  const engine = createEngine({ ctx, cache: createCache({ dir: join(base, 'cache') }) })
+  const a = await engine.understand({ messageId: 42, botId: 'A', platform: 'qq' })
+  assert.equal(a.transcript.text, 'A 的转写')
+  // 同一 messageId 指定机器人 B：不能命中 A 的缓存
+  const b = await engine.understand({ messageId: 42, botId: 'B', platform: 'qq' })
+  assert.equal(b.transcript.text, 'B 的转写')
+  assert.deepEqual(calls, [
+    ['A', 'fetch_ptt_text', 42],
+    ['B', 'fetch_ptt_text', 42],
+  ])
+  // 未指定机器人：不复用显式 bot 的结果
+  const any = await engine.understand({ messageId: 42 })
+  assert.equal(any.transcript.text, 'A 的转写')
+  assert.equal(calls.length, 3)
+  // 显式 A 再次请求命中自己的缓存，不再调用
+  const a2 = await engine.understand({ messageId: 42, botId: 'A', platform: 'qq' })
+  assert.equal(a2.transcript.text, 'A 的转写')
+  assert.equal(calls.length, 3)
+  rmSync(base, { recursive: true, force: true })
+})
+
+test('video-understand：缓存命中返回前仍按当前时长/体积限额校验', async () => {
+  const base = tmp()
+  const file = join(base, 'video.mp4')
+  writeFileSync(file, 'dummy-video-bytes')
+  const { ctx, ffmpegCalls } = fakeCtx({ base })
+  const engine = createEngine({ ctx, cache: createCache({ dir: join(base, 'cache') }) })
+  const r = await engine.understand(file)
+  assert.equal(r.meta.durationSec, 20)
+  const calls = ffmpegCalls.length
+
+  ctx.config.maxDurationSec = 10
+  await assert.rejects(() => engine.understand(file), /超过上限 10s/)
+  assert.equal(ffmpegCalls.length, calls)
+  ctx.config.maxDurationSec = 7200
+
+  ctx.config.maxSizeMB = 0.000001 // 约 1 字节，小于文件大小
+  await assert.rejects(() => engine.understand(file), /超过上限/)
+  ctx.config.maxSizeMB = 1024
+  const again = await engine.understand(file)
+  assert.ok(again.cachedAt)
+  rmSync(base, { recursive: true, force: true })
+})
+
+test('video-understand：短链解析结果用于实际处理并保留原始 raw，无 FFmpeg/ASR 也能走字幕路线', async () => {
+  const base = tmp()
+  const calls = []
+  const fetchImpl = async (input) => {
+    const url = String(input)
+    calls.push(url)
+    if (url === 'https://b23.tv/abc123') {
+      return new Response(null, {
+        status: 302,
+        headers: { location: 'https://www.bilibili.com/video/BV1xx411c7mD?p=2' },
+      })
+    }
+    if (url.startsWith('https://api.bilibili.com/x/web-interface/view')) {
+      return Response.json({
+        code: 0,
+        data: {
+          bvid: 'BV1xx411c7mD',
+          aid: 1,
+          cid: 100,
+          title: '短链测试视频',
+          desc: '',
+          duration: 20,
+          owner: { name: 'UP' },
+          pages: [
+            { cid: 101, page: 1, part: 'P1', duration: 15 },
+            { cid: 102, page: 2, part: 'P2', duration: 20 },
+          ],
+        },
+      })
+    }
+    if (url.startsWith('https://api.bilibili.com/x/player/v2')) {
+      return Response.json({
+        code: 0,
+        data: { subtitle: { subtitles: [{ lan: 'zh-CN', subtitle_url: 'https://93.184.216.34/sub.json' }] } },
+      })
+    }
+    if (url === 'https://93.184.216.34/sub.json') {
+      return Response.json({
+        body: [
+          { from: 0, to: 3, content: '第一句字幕' },
+          { from: 3, to: 6, content: '第二句字幕' },
+        ],
+      })
+    }
+    return new Response('not found', { status: 404 })
+  }
+  const { ctx } = fakeCtx({ base, overrides: { get: () => null } })
+  const engine = createEngine({ ctx, cache: createCache({ dir: join(base, 'cache') }), fetchImpl })
+  const r = await engine.understand('https://b23.tv/abc123')
+  assert.equal(r.input.raw, 'https://b23.tv/abc123')
+  assert.equal(r.input.kind, 'bilibili')
+  assert.equal(r.meta.title, '短链测试视频 - P2')
+  assert.equal(r.meta.durationSec, 20)
+  assert.equal(r.transcript.source, 'subtitle')
+  assert.match(r.transcript.text, /第一句字幕/)
+  assert.ok(calls.includes('https://b23.tv/abc123'))
+  assert.ok(calls.some((u) => u.startsWith('https://api.bilibili.com/x/web-interface/view')))
+  // 第二次只需解析短链得到同一身份即可命中缓存，不再请求视频元数据 / 字幕接口
+  const before = calls.length
+  const r2 = await engine.understand('https://b23.tv/abc123')
+  assert.ok(r2.cachedAt)
+  assert.equal(r2.transcript.text, r.transcript.text)
+  assert.equal(calls.length, before + 1)
+  assert.equal(calls.at(-1), 'https://b23.tv/abc123')
+  rmSync(base, { recursive: true, force: true })
+})
+
+test('video-understand：公网 URL 经逐跳校验下载到本地后交给 FFmpeg，重定向到内网被拒绝', async () => {
+  const base = tmp()
+  const { ctx, ffmpegCalls } = fakeCtx({ base })
+  const seen = []
+  const fetchImpl = async (input) => {
+    const url = String(input)
+    seen.push(url)
+    if (url === 'https://93.184.216.34/v.mp4') {
+      return new Response(Buffer.from('fake-mp4-bytes'), {
+        status: 200,
+        headers: { 'content-type': 'video/mp4' },
+      })
+    }
+    if (url === 'https://93.184.216.34/redirect.mp4') {
+      return new Response(null, { status: 302, headers: { location: 'http://127.0.0.1:8080/private.wav' } })
+    }
+    throw new Error('unexpected fetch ' + url)
+  }
+  const engine = createEngine({ ctx, cache: createCache({ dir: join(base, 'cache') }), fetchImpl })
+  const r = await engine.understand('https://93.184.216.34/v.mp4')
+  assert.equal(r.input.kind, 'url')
+  assert.equal(r.transcript.source, 'asr')
+  assert.equal(r.meta.sizeBytes, 14)
+  const iArgs = ffmpegCalls.map((args) => args[args.indexOf('-i') + 1])
+  assert.ok(iArgs.length > 0 && iArgs.every((x) => !/^https?:/i.test(x)))
+  assert.ok(iArgs.every((x) => x.startsWith(join(base, 'data', 'media'))))
+  // 处理完成后临时媒体文件被清理
+  assert.equal(readdirSync(join(base, 'data', 'media')).length, 0)
+
+  // 302 跳转到内网地址：在第二跳被公网地址校验拦截，不会继续请求
+  const before = seen.length
+  await assert.rejects(() => engine.understand('https://93.184.216.34/redirect.mp4'), /不允许访问/)
+  assert.equal(seen.length, before + 1)
+  assert.equal(seen.at(-1), 'https://93.184.216.34/redirect.mp4')
+  rmSync(base, { recursive: true, force: true })
+})
+
+test('video-understand：工具读取本地文件前检查会话授权，有权限时仍可处理', async () => {
+  const base = tmp()
+  const file = join(base, 'secret.mp4')
+  writeFileSync(file, 'dummy')
+  const { ctx } = fakeCtx({ base })
+  ctx.server = { get() {}, post() {} }
+  let build
+  ctx.tool = (builder) => {
+    build = builder
+  }
+  ctx.provide = () => () => {}
+  apply(ctx)
+  const denied = build({
+    target: { type: 'private', id: '1' },
+    sessionId: 's1',
+    level: 'social',
+    chat: { kind: 'private', chatId: 'private:1' },
+  })
+  const denyRes = await denied[0].execute({ source: file })
+  assert.equal(denyRes.ok, false)
+  assert.match(denyRes.message, /权限/)
+  const allowed = build({
+    target: { type: 'private', id: '1' },
+    sessionId: 's1',
+    level: 'full',
+    chat: { kind: 'private', chatId: 'private:1' },
+  })
+  const okRes = await allowed[0].execute({ source: file })
+  assert.equal(okRes.ok, true)
+  assert.match(okRes.message, /语音转写/)
   rmSync(base, { recursive: true, force: true })
 })
