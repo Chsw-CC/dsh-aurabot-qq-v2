@@ -1,0 +1,14 @@
+{
+  "name": "@aurabot-plugin/video-understand",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "main": "./index.js",
+  "description": "可复用的视频理解基础模块：字幕 → ASR → 抽帧+VLM 自动路由降级，带缓存",
+  "aurabot": {
+    "api": 3,
+    "displayName": "视频理解",
+    "platforms": ["*"]
+  }
+}

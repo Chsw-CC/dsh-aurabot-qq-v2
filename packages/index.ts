@@ -36,6 +36,8 @@ import * as song from './modules/song/index.ts'
 import * as video from './modules/video/index.ts'
 import * as gifToGrid from './modules/gif-to-grid/index.ts'
 import * as imageRecovery from './modules/image-recovery/index.ts'
+import * as inputRejectionNotice from './modules/input-rejection-notice/index.ts'
+import * as videoUnderstand from './modules/video-understand/index.ts'
 import * as sandbox from './adapters/sandbox/index.ts'
 import * as official from './adapters/qq/qq-official/src/plugin.ts'
 import * as oneBot from './adapters/qq/onebot-v11/src/plugin.ts'
@@ -72,6 +74,8 @@ const entries: Array<[string, Record<string, any>]> = [
   ['video', video],
   ['gif-to-grid', gifToGrid],
   ['image-recovery', imageRecovery],
+  ['input-rejection-notice', inputRejectionNotice],
+  ['video-understand', videoUnderstand],
 ]
 
 function builtinAdapter(folder: string, mod: Record<string, unknown>, id?: string): ModuleDef {

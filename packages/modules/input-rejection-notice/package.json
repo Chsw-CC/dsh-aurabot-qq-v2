@@ -1,0 +1,14 @@
+{
+  "name": "@aurabot-plugin/input-rejection-notice",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "main": "./index.js",
+  "description": "聊天连续被网关输入拒绝时提醒主人，不删除历史、不自动重试",
+  "aurabot": {
+    "api": 3,
+    "displayName": "连续输入拒绝提醒",
+    "platforms": ["*"]
+  }
+}
