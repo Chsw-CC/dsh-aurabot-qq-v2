@@ -1,12 +1,18 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+#
 # CodeRabbit configuration for the review fork of dsh-aurabot-qq-v2.
 # The synthetic base branch is `upstream-beta` (upstream aureth-labs beta),
 # so auto-review has to opt into it explicitly.
+#
+# Shared review policy across Chsw-CC's public repositories: the review knobs
+# proven on dsh-GOkifu-compact and dsh-connect-doubao-plus are merged here.
 language: zh-CN
 
 reviews:
   profile: chill
   high_level_summary: true
   changed_files_summary: true
+  # Sequence diagrams add tokens without being read on these diffs.
   sequence_diagrams: false
   collapse_walkthrough: true
   review_status: true
@@ -20,6 +26,13 @@ reviews:
     enabled: true
     drafts: false
     auto_incremental_review: true
+    # Three iterations covers fix-and-recheck without paying for a fourth pass
+    # over a diff the reviewer has already read.
+    auto_pause_after_reviewed_commits: 3
+    ignore_title_keywords:
+      - "WIP"
+      - "DO NOT MERGE"
+      - "chore(release)"
     base_branches:
       - "^upstream-beta$"
   path_filters:
@@ -28,3 +41,11 @@ reviews:
     - "!node_modules/**"
     - "!data/models/**"
     - "!pnpm-lock.yaml"
+  path_instructions:
+    - path: "**/*.{yml,yaml}"
+      instructions: |
+        `cordis.patch.yml` is the manifest that makes the package installable
+        via `dsh plugin add`; a YAML error in it fails silently rather than
+        loudly. This file is also parsed by CodeRabbit, which ignores an
+        invalid configuration without reporting it. Check indentation and
+        quoting rather than only the values.
